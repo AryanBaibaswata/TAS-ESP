@@ -58,8 +58,11 @@ const String myNodeId = "c1f07818-129c-4dc0-8c21-14ec48cc0e20";
 const String myApiKey = "83bf2898c5c74e4687052b97561041aa3a75d9c4f012225c6ce134af803bc677";
 const String mySecret = "7aac764bb87cdc8fad8a9d2e757464f8ced3b338e4fdb3c13e031fecc9f42020";
 
+// const char* ssid = "NSUT_HSL_WIFI";
+const char* password = "Nsut_HSL@2023";
 const char* ssid = "Dr_Nayak_EXT";
-const char* password = "75491895";
+// const char* password = "Nsut_HSL@2023";
+// const char* endpointUrl = "https://tas.sniperxyz.space/api/v1/sync";
 const char* endpointUrl = "https://tas.sniperxyz.space/api/v1/sync";
 
 // ==========================================
@@ -80,7 +83,13 @@ struct PktUserAuth  {
   char userId[9];        // The Hex UID of the card
   bool isAuthorized;     // true = Add, false = Revoke
 };
-#pragma pack(pop)
+// --- M-TCP Auto-Retry Trackers ---
+unsigned long lastSynSentTime = 0;
+const unsigned long SYN_TIMEOUT_MS = 15000;      // Retry Handshake every 5 seconds
+
+unsigned long lastQueueFlushTime = 0;
+const unsigned long PAYLOAD_TIMEOUT_MS = 10000;
+#pragma pack(pop)1
 
 // The Gateway's Secure RAM Vault
 struct NodeIdentity {
@@ -105,7 +114,7 @@ MFRC522 mfrc522(RC522_SS_PIN, RC522_RST_PIN);
 bool isGateway = false;
 bool hasNFC = false;
 uint16_t knownGatewayAddress = BROADCAST_ADDR;
-unsigned long lastDiscoveryPulse = 0;
+unsigned long lastDiscoveryPulse = 0; 
 uint16_t packetCounter = 1;
 
 // Time & Identity State
@@ -198,14 +207,31 @@ void processReceivedPackets(void* pvParameters) {
   for (;;) {
     ulTaskNotifyTake(pdPASS, portMAX_DELAY);
     while (radio.getReceivedQueueSize() > 0) {
+      
+      // RACING SHIELD: If the main loop is currently reading a packet, wait!
+      if (hasNewPacket) {
+         vTaskDelay(50 / portTICK_PERIOD_MS);
+         break; // Leave the packet in the radio queue and try again later
+      }
+
       AppPacket<uint8_t>* packet = radio.getNextAppPacket<uint8_t>();
+      
       if (packet->getPayloadLength() > 16) {
         incomingSize = packet->getPayloadLength() - 16;
-        // Decrypt dynamically sized payload using the prepended IV
-        cryptData(packet->payload + 16, incomingBuffer, incomingSize, packet->payload);
-        incomingSourceAddr = packet->src;
-        hasNewPacket = true;
+        
+        // OVERFLOW SHIELD: Reject corrupted RF noise claiming to be massive
+        if (incomingSize > sizeof(incomingBuffer)) {
+          Serial.println("\n[RX ERROR] Packet exceeds buffer size. Dropped.");
+        } else {
+          incomingSourceAddr = packet->src; 
+          Serial.printf("\n[RX] <--- Received %d bytes from Node 0x%X. Decrypting...\n", packet->getPayloadLength(), incomingSourceAddr);
+          cryptData(packet->payload + 16, incomingBuffer, incomingSize, packet->payload);
+          hasNewPacket = true; // Lock the buffer for the main loop
+        }
+      } else {
+        Serial.printf("\n[RX ERROR] Dropped malformed packet from Node 0x%X.\n", packet->src);
       }
+      
       radio.deletePacket(packet);
     }
   }
@@ -390,110 +416,136 @@ void loop() {
   }
   
   if (hasNewPacket) {
-    hasNewPacket = false;
-    char pktType = incomingBuffer[0]; // Read the unencrypted struct type
+    char pktType = incomingBuffer[0]; 
     
     // --- 1. M-TCP HANDSHAKE ROUTING ---
     if (pktType == 'D' && !isGateway) {
-      PktDiscovery* pulse = (PktDiscovery*)incomingBuffer;
+      PktDiscovery pulse; memcpy(&pulse, incomingBuffer, sizeof(PktDiscovery)); // SAFE MEMORY COPY
       knownGatewayAddress = incomingSourceAddr;
       
       if (!isTimeSynced) {
-        unixTimeOffset = pulse->timestamp - (millis() / 1000);
+        unixTimeOffset = pulse.timestamp - (millis() / 1000);
         isTimeSynced = true;
-        Serial.printf("[TIME] Synced via Mesh! Unix: %u\n", pulse->timestamp);
-        
-        // Retroactive processing for blind-spot taps
-        for (auto& tap : pendingTaps) {
-          uint32_t retroUnixTime = (tap.tapMillis / 1000) + unixTimeOffset;
-          PktPayload retroTx; retroTx.type = 'P'; retroTx.packetId = packetCounter++;
-          retroTx.action = 'C'; retroTx.timestamp = retroUnixTime; retroTx.quantity = 1;
-          strcpy(retroTx.userId, tap.userId.c_str()); strcpy(retroTx.weaponId, "M4A1-0042");
-          String sigPayload = "tx-" + String(retroUnixTime) + "|" + myNodeId + "|" + tap.userId + "|M4A1-0042|checkout|" + String(retroUnixTime);
-          generateRawSignature(sigPayload, mySecret, retroTx.signature);
-          txQueue.push_back(retroTx); 
-        }
-        pendingTaps.clear(); 
+        Serial.printf("[TIME] Synced via Mesh! Unix: %u\n", pulse.timestamp);
       }
       
-      // If we don't have an alias yet, trigger Step 1 of the Handshake!
       if (!hasOfficialAlias) {
         Serial.println("[M-TCP] Step 1: Sending SYN credentials...");
         PktSyn syn; syn.type = 'H'; syn.tempMacId = myTempMacId;
         uuidToBytes(myNodeId.c_str(), syn.nodeId); hexToBytes(myApiKey.c_str(), syn.apiKey, 32);
         sendEncryptedPacket(knownGatewayAddress, (uint8_t*)&syn, sizeof(PktSyn));
+        
+        lastSynSentTime = millis(); // <-- ADD THIS: Start the timeout clock
       } else {
-        flushQueueToGateway(); // We are synced and identified, transmit backlog!
+        flushQueueToGateway(); 
       }
     } 
     
     else if (pktType == 'H' && isGateway) {
-      PktSyn* syn = (PktSyn*)incomingBuffer;
-      uint8_t newAlias = nextAvailableAlias++;
+      PktSyn syn; memcpy(&syn, incomingBuffer, sizeof(PktSyn)); 
+      uint8_t assignedAlias = 0;
       
-      NodeIdentity identity; identity.isVerified = false;
-      memcpy(identity.nodeId, syn->nodeId, 16); memcpy(identity.apiKey, syn->apiKey, 32);
-      dynamicKeychain[newAlias] = identity;
+      // 1. IDEMPOTENCY CHECK: Do we already know this node?
+      for (auto const& pair : dynamicKeychain) {
+        if (memcmp(pair.second.nodeId, syn.nodeId, 16) == 0) {
+          assignedAlias = pair.first; // Re-use the existing Alias
+          break;
+        }
+      }
+      
+      // 2. If it's a completely new node, issue a new Alias
+      if (assignedAlias == 0) {
+        assignedAlias = nextAvailableAlias++;
+        NodeIdentity identity; identity.isVerified = false;
+        memcpy(identity.nodeId, syn.nodeId, 16); memcpy(identity.apiKey, syn.apiKey, 32);
+        dynamicKeychain[assignedAlias] = identity;
+      }
 
-      Serial.printf("[M-TCP] Step 2: Sending SYN-ACK. Issuing Alias %d...\n", newAlias);
-      PktSynAck synAck; synAck.type = 'K'; synAck.tempMacId = syn->tempMacId; synAck.assignedAlias = newAlias;
+      Serial.printf("[M-TCP] Step 2: Sending SYN-ACK. Issuing Alias %d...\n", assignedAlias);
+      PktSynAck synAck; synAck.type = 'K'; synAck.tempMacId = syn.tempMacId; synAck.assignedAlias = assignedAlias;
+      
+      delay(100); 
       sendEncryptedPacket(incomingSourceAddr, (uint8_t*)&synAck, sizeof(PktSynAck));
     }
     
     else if (pktType == 'K' && !isGateway) {
-      PktSynAck* synAck = (PktSynAck*)incomingBuffer;
-      if (synAck->tempMacId == myTempMacId) { // Verify this is actually for us
-        myOfficialAlias = synAck->assignedAlias;
+      PktSynAck synAck; memcpy(&synAck, incomingBuffer, sizeof(PktSynAck));
+      if (synAck.tempMacId == myTempMacId) { 
+        myOfficialAlias = synAck.assignedAlias;
         hasOfficialAlias = true;
         
         Serial.printf("[M-TCP] Step 3: Sending ACK. Official Alias is %d!\n", myOfficialAlias);
         PktAck ack; ack.type = 'F'; ack.assignedAlias = myOfficialAlias;
+        
+        delay(100);
         sendEncryptedPacket(knownGatewayAddress, (uint8_t*)&ack, sizeof(PktAck));
-        flushQueueToGateway(); // We are fully connected, flush data!
+        flushQueueToGateway(); 
       }
     }
     
     else if (pktType == 'F' && isGateway) {
-      PktAck* ack = (PktAck*)incomingBuffer;
-      if (dynamicKeychain.count(ack->assignedAlias) > 0) {
-        dynamicKeychain[ack->assignedAlias].isVerified = true;
-        Serial.printf("[M-TCP] Connection Established. Node %d verified.\n", ack->assignedAlias);
+      PktAck ack; memcpy(&ack, incomingBuffer, sizeof(PktAck));
+      if (dynamicKeychain.count(ack.assignedAlias) > 0) {
+        dynamicKeychain[ack.assignedAlias].isVerified = true;
+        Serial.printf("[M-TCP] Connection Established. Node %d verified.\n", ack.assignedAlias);
       }
     }
 
     // --- 2. TRANSACTION ROUTING ---
     else if (pktType == 'P' && isGateway) {
-      PktPayload* data = (PktPayload*)incomingBuffer;
-      Serial.printf("[MESH] Payload received from Alias %d. Uploading...\n", data->alias);
-      if (uploadToServer(data)) {
-        PktPayloadAck ackPacket; ackPacket.type = 'A'; ackPacket.packetId = data->packetId;
+      PktPayload data; memcpy(&data, incomingBuffer, sizeof(PktPayload));
+      Serial.printf("[MESH] Payload received from Alias %d. Uploading...\n", data.alias);
+      
+      // Pass the address of our safe struct to the upload function
+      if (uploadToServer(&data)) {
+        PktPayloadAck ackPacket; ackPacket.type = 'A'; ackPacket.packetId = data.packetId;
+        delay(100);
         sendEncryptedPacket(incomingSourceAddr, (uint8_t*)&ackPacket, sizeof(PktPayloadAck));
       }
     }
 
     else if (pktType == 'A' && !isGateway) {
-      PktPayloadAck* ack = (PktPayloadAck*)incomingBuffer;
+      PktPayloadAck ack; memcpy(&ack, incomingBuffer, sizeof(PktPayloadAck));
       for (auto it = txQueue.begin(); it != txQueue.end(); ) {
-        if (it->packetId == ack->packetId) { it = txQueue.erase(it); } else { ++it; }
+        if (it->packetId == ack.packetId) { it = txQueue.erase(it); } else { ++it; }
       }
     }
+    
+    // --- 3. OTA ACL UPDATES ---
     else if (pktType == 'U') {
-      PktUserAuth* authUpdate = (PktUserAuth*)incomingBuffer;
-      String incomingUid = String(authUpdate->userId);
+      PktUserAuth authUpdate; memcpy(&authUpdate, incomingBuffer, sizeof(PktUserAuth));
+      String incomingUid = String(authUpdate.userId);
+      Serial.printf("[MESH ACL] OTA Update routing observed for User %s.\n", incomingUid.c_str());
+    }
+
+    // RELEASE THE LOCK so the background task can read the next packet
+    hasNewPacket = false; 
+  }
+  // --- M-TCP RELIABILITY ENGINE (EDGE NODE AUTO-RETRIES) ---
+  if (!isGateway && knownGatewayAddress != BROADCAST_ADDR) {
+    
+    // Scenario 1: We sent a SYN, but the Gateway's SYN-ACK was lost in the radio static.
+    if (!hasOfficialAlias && (millis() - lastSynSentTime > SYN_TIMEOUT_MS)) {
+      Serial.println("\n[M-TCP WARN] Handshake timeout. Gateway did not respond. Retrying SYN...");
+      PktSyn syn; syn.type = 'H'; syn.tempMacId = myTempMacId;
+      uuidToBytes(myNodeId.c_str(), syn.nodeId); hexToBytes(myApiKey.c_str(), syn.apiKey, 32);
+      sendEncryptedPacket(knownGatewayAddress, (uint8_t*)&syn, sizeof(PktSyn));
       
-      if (authUpdate->isAuthorized) {
-        authorizedUsers.insert(incomingUid);
-        Serial.println("[MESH ACL] OTA Update Received: Added User " + incomingUid);
-      } else {
-        authorizedUsers.erase(incomingUid);
-        Serial.println("[MESH ACL] OTA Update Received: REVOKED User " + incomingUid);
-      }
+      lastSynSentTime = millis(); // Reset the clock
+    }
+    
+    // Scenario 2: We sent a Weapon Checkout, but the Gateway's Server-ACK was lost.
+    else if (hasOfficialAlias && !txQueue.empty() && (millis() - lastQueueFlushTime > PAYLOAD_TIMEOUT_MS)) {
+      Serial.printf("\n[M-TCP WARN] Server ACK timeout. Retrying %d unconfirmed payload(s)...\n", txQueue.size());
+      
+      // Make sure we update the timer BEFORE flushing, otherwise a failed flush loops instantly
+      lastQueueFlushTime = millis(); 
+      flushQueueToGateway();
     }
   }
-
   // --- GATEWAY DISCOVERY BEACON ---
-  // --- GATEWAY DISCOVERY BEACON ---
-  if (isGateway && (millis() - lastDiscoveryPulse > 15000 || lastDiscoveryPulse == 0)) { 
+  
+  if (isGateway && (millis() - lastDiscoveryPulse > 2000 || lastDiscoveryPulse == 0)) { 
     Serial.println("[GATEWAY] Broadcasting Discovery/Time Pulse to sync network...");
     PktDiscovery pulse; 
     pulse.type = 'D'; 
@@ -522,7 +574,7 @@ void loop() {
     if (authorizedUsers.count(scannedId) == 0) {
         Serial.println("\n[SECURITY] UNAUTHORIZED CARD DETECTED: " + scannedId);
         Serial.println("[SECURITY] Access Denied. Transaction aborted.");
-        delay(2000); 
+        delay(2000);
         return; // Halt immediately. Do not queue, do not transmit!
       }
 
